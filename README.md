@@ -47,7 +47,7 @@ GHOSTBIN_BIND=127.0.0.1:8081             # listen address (localhost by default)
 ## Testing
 
 ```bash
-cargo test                  # 26 tests; fixture binary is compiled with cc at test time
+cargo test                  # 29 tests; fixture binaries are compiled with cc at test time
 cargo clippy --all-targets  # clean
 cargo build --release
 ```
