@@ -370,7 +370,7 @@ impl BinaryAnalyzer {
                 binary.format = BinaryFormat::Pe;
                 binary.architecture = Architecture::from_pe_machine(pe.header.coff_header.machine);
                 let image_base = pe.image_base as u64;
-                binary.entry_point = image_base + pe.entry as u64;
+                binary.entry_point = image_base.wrapping_add(pe.entry as u64);
 
                 for sect in &pe.sections {
                     let name = sect
@@ -379,7 +379,7 @@ impl BinaryAnalyzer {
                         .unwrap_or_default();
                     binary.sections.push(Section {
                         name,
-                        address: image_base + sect.virtual_address as u64,
+                        address: image_base.wrapping_add(sect.virtual_address as u64),
                         size: sect.size_of_raw_data as u64,
                         offset: sect.pointer_to_raw_data as u64,
                         flags: sect.characteristics as u64,
@@ -402,7 +402,7 @@ impl BinaryAnalyzer {
                 // Exports double as the function list for PE binaries
                 for export in &pe.exports {
                     if let Some(name) = export.name {
-                        let addr = image_base + export.rva as u64;
+                        let addr = image_base.wrapping_add(export.rva as u64);
                         binary.symbols.push(Symbol {
                             name: name.to_string(),
                             address: addr,
@@ -460,10 +460,14 @@ impl BinaryAnalyzer {
         });
 
         if let Some(text) = text_section {
-            let start = text.sh_offset as usize;
-            let end = start + text.sh_size as usize;
-            if end <= data.len() {
-                let text_data = &data[start..end];
+            // Header fields come from the (possibly malformed) file:
+            // check the range before slicing.
+            let range = usize::try_from(text.sh_offset).ok().and_then(|start| {
+                let end = start.checked_add(usize::try_from(text.sh_size).ok()?)?;
+                (end <= data.len()).then_some(start..end)
+            });
+            if let Some(range) = range {
+                let text_data = &data[range];
                 let base_addr = text.sh_addr;
 
                 match arch {
@@ -648,7 +652,7 @@ impl BinaryAnalyzer {
 
         // Find the section containing this address
         let section = binary.sections.iter().find(|s| {
-            s.address <= address && address < s.address + s.size
+            s.address <= address && address < s.address.saturating_add(s.size)
         });
 
         let code = if let Some(sec) = section {
@@ -658,7 +662,7 @@ impl BinaryAnalyzer {
             } else {
                 (sec.size as usize).saturating_sub(offset)
             };
-            let start = sec.offset as usize + offset;
+            let start = (sec.offset as usize).saturating_add(offset);
             if start >= binary.data.len() {
                 anyhow::bail!("function bytes are outside the file bounds");
             }
@@ -671,16 +675,25 @@ impl BinaryAnalyzer {
                     for ph in &elf.program_headers {
                         if ph.p_type == goblin::elf::program_header::PT_LOAD {
                             let seg_start = ph.p_vaddr;
-                            let seg_end = ph.p_vaddr + ph.p_filesz;
+                            let seg_end = ph.p_vaddr.saturating_add(ph.p_filesz);
                             if seg_start <= address && address < seg_end {
-                                let file_offset = (address - seg_start + ph.p_offset) as usize;
-                                let max_size = (ph.p_filesz - (address - seg_start)) as usize;
+                                // p_offset / p_filesz come from the file and may
+                                // point past its end: clamp to the real data.
+                                let file_offset = (address - seg_start)
+                                    .checked_add(ph.p_offset)
+                                    .and_then(|o| usize::try_from(o).ok())
+                                    .filter(|&o| o < binary.data.len())
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("function bytes are outside the file bounds")
+                                    })?;
+                                let max_size = usize::try_from(seg_end - address).unwrap_or(usize::MAX);
                                 let size = if function.size > 0 {
                                     std::cmp::min(function.size as usize, max_size)
                                 } else {
                                     max_size
                                 };
-                                return Self::disassemble_bytes(&binary.data[file_offset..file_offset + size],
+                                let end = file_offset.saturating_add(size).min(binary.data.len());
+                                return Self::disassemble_bytes(&binary.data[file_offset..end],
                                         address,
                                         binary.architecture,
                                     );
